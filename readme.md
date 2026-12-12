@@ -194,12 +194,12 @@ Vanilla ES6+, no framework, no build step. Components rebuild on state change by
 
 - One environment. No dev/staging split.
 - CI/CD is scoped to `prod-*` commit prefixes via GitHub Actions: not a full pipeline.
-- No backups. Local-path PVCs on one node: if the droplet dies, data goes with it.
 - Single point of failure. Single-node k3s means no high availability: if the droplet goes down, the entire stack goes down with it. Remediation: in a production environment this would be deployed across a managed Kubernetes control plane (EKS/GKE) with a multi-AZ node group.
 - Inline documentation: Manifests and scripts have comments explaining non-obvious values or why a particular configuration was chosen. The goal for this repo is that every config value that isn't self-evident has a comment next to it.
 - `force_rollback` on DB methods is a testing convenience, not a production pattern.
 - **Single-namespace monitoring**: Grafana, Loki, and Alloy run inside the `portfolio` namespace alongside the application. In a real multi-tenant environment, observability infrastructure lives in a dedicated `monitoring` namespace - the same Grafana/Loki stack then serves `portfolio`, `staging`, `payments`, or any other namespace without being coupled to one application. The mechanics: Alloy's `ClusterRole` grants `get/watch/list` on pods cluster-wide, and the `ClusterRoleBinding` maps that role to the `alloy` ServiceAccount in `monitoring`, so it can tail logs from every namespace while running in its own. Keeping them separate also means you can wipe `kubectl delete namespace portfolio` during a clean deploy cycle without taking down observability. For this single-environment demo the separation adds DNS complexity (`loki.monitoring.svc.cluster.local` vs `loki.portfolio.svc.cluster.local`) with no operational benefit, so everything lives in `portfolio`.
-
+- No data backups. Local-path PVCs on one node: if the droplet dies, data goes with it.
+- **Third-party images can vanish.** As of Dec 2026, `minio/minio` is no longer available on Docker Hub; the deployment only survives because k3s still has a local copy (`imagePullPolicy: IfNotPresent`). Every third-party image the cluster runs is backed up on my Google Drive (`image-backup/`, ~1.2 GB, exported Dec 12, 2026), created with `sudo k3s ctr images export <file>.tar <image>` and restored with `sudo k3s ctr images import <file>.tar`. Our own `portfolio-*` images are not included; they are rebuilt from this repo on every deploy. Long-term fix: move to the `pgsty/minio` fork or a private registry.
 
 ---
 ## Pod Breakdown (4GB Droplet)
