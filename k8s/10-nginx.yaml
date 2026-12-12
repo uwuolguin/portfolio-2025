@@ -173,8 +173,8 @@ data:
         # If the client can't receive data for longer than this, nginx closes the connection.
         send_timeout 10s;
 
-        # Gzip is a compression algorithm. When nginx sends a response
-        # back to the client, instead of sending the raw bytes it compresses them first — the client receives
+        # Gzip is a compression algorithm. When nginx sends a response 
+        # back to the client, instead of sending the raw bytes it compresses them first — the client receives 
         # a smaller payload, decompresses it, and renders it.
         gzip on;
 
@@ -306,12 +306,9 @@ data:
             # nothing for HTTP->HTTPS downgrades.
             add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 
-            # Block dot-files and dot-dirs (.env, .git/, .htaccess).
-            # Regex: /\.  = a slash immediately followed by a literal dot.
-            #   \.  escaped dot -> matches only a real "."
-            #   .   unescaped   -> would match ANY character (wildcard)
-            # Unanchored, so it matches "/." anywhere in the URI.
+            # Block access to dot-files (.git, .env, .htaccess, etc.).
             location ~ /\. {
+                deny all;
                 return 404;
             }
 
