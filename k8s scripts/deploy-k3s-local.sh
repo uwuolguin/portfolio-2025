@@ -53,40 +53,27 @@ export KUBECONFIG="$HOME/.kube/config"
 # =============================================================================
 # Helper functions
 # =============================================================================
-wait_for_deployment_ready() {
+# Waits for a Deployment rollout to finish using `kubectl rollout status`.
+# Unlike counting pods by label, this tracks the Deployment's own rollout:
+# it succeeds only when the NEW ReplicaSet is fully ready and old pods are
+# gone, and it ignores leftover pods from previous/stuck rollouts.
+# (Counting pods by label made a stuck rollout show up as 1/2 and fail the
+# deploy even after the new pod recovered.)
+wait_for_rollout() {
     local name="$1"
     local namespace="$2"
     local timeout="${3:-180}"
     local description="${4:-$name}"
 
-    log_info "Waiting for $description (max ${timeout}s)..."
+    log_info "Waiting for $description rollout (max ${timeout}s)..."
 
-    local counter=0
-    local interval=5
-
-    while [ $counter -lt $timeout ]; do
-        local desired=$(kubectl get deployment "$name" -n "$namespace" \
-            -o jsonpath='{.spec.replicas}' 2>/dev/null)
-        local ready=$(kubectl get deployment "$name" -n "$namespace" \
-            -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
-
-        desired="${desired:-1}"
-        ready="${ready:-0}"
-
-        if [ "$ready" = "$desired" ] && [ "$ready" != "0" ]; then
-            log_success "$description ready ($ready/$desired)"
-            return 0
-        fi
-
-        if [ $((counter % 20)) -eq 0 ]; then
-            log_info "  $description: $ready/$desired ready (${counter}/${timeout}s)"
-        fi
-
-        sleep $interval
-        counter=$((counter + interval))
-    done
+    if kubectl rollout status "deployment/$name" -n "$namespace" --timeout="${timeout}s"; then
+        log_success "$description ready"
+        return 0
+    fi
 
     log_error "$description failed within ${timeout}s"
+    kubectl get pods -n "$namespace" -l "app=$name" -o wide 2>/dev/null
     kubectl describe deployment "$name" -n "$namespace" 2>/dev/null | tail -20
     return 1
 }
@@ -124,44 +111,6 @@ wait_for_statefulset_ready() {
 
     log_error "$description failed within ${timeout}s"
     kubectl describe statefulset "$name" -n "$namespace" 2>/dev/null | tail -20
-    return 1
-}
-
-wait_for_pods_ready() {
-    local selector="$1"
-    local namespace="$2"
-    local timeout="${3:-120}"
-    local description="${4:-$selector}"
-
-    log_info "Waiting for $description (max ${timeout}s)..."
-
-    local counter=0
-    local interval=5
-
-    while [ $counter -lt $timeout ]; do
-        local ready=$(kubectl get pods -n "$namespace" -l "$selector" \
-            -o jsonpath='{.items[*].status.containerStatuses[*].ready}' 2>/dev/null | tr ' ' '\n' | grep -c "true")
-        local total=$(kubectl get pods -n "$namespace" -l "$selector" \
-            --no-headers 2>/dev/null | wc -l | tr -d ' ')
-
-        ready="${ready:-0}"
-        total="${total:-0}"
-
-        if [ "$total" -gt "0" ] && [ "$ready" = "$total" ]; then
-            log_success "$description ready ($ready/$total)"
-            return 0
-        fi
-
-        if [ $((counter % 20)) -eq 0 ]; then
-            log_info "  $description: $ready/$total ready (${counter}/${timeout}s)"
-        fi
-
-        sleep $interval
-        counter=$((counter + interval))
-    done
-
-    log_error "$description failed within ${timeout}s"
-    kubectl describe pods -n "$namespace" -l "$selector" 2>/dev/null | tail -20
     return 1
 }
 
@@ -327,6 +276,18 @@ log_info "Detected droplet IP: $DROPLET_IP"
 # Namespace
 log_info "Creating namespace..."
 kubectl apply -f "$K8S_DIR/00-namespace.yaml"
+echo ""
+
+# Pods stuck in CrashLoopBackOff
+# Kubernetes never deletes a crashing pod on its own: restartPolicy: Always
+# restarts the container in place with exponential backoff (10s, 20s, 40s...
+# up to 5 min). If a dependency was down for a while (e.g. MinIO), the pod can
+# sit in backoff long after the dependency is back, and the rollout waits below
+# time out. Deleting the pod lets its Deployment recreate it fresh, no backoff.
+log_info "Deleting pods stuck in CrashLoopBackOff..."
+kubectl get pods -n portfolio --no-headers 2>/dev/null \
+  | awk '$3=="CrashLoopBackOff"{print $1}' \
+  | xargs -r kubectl delete pod -n portfolio
 echo ""
 
 # TLS secret
@@ -505,7 +466,7 @@ echo ""
 # =============================================================================
 log_info "Deploying Redis..."
 kubectl apply -f "$K8S_DIR/06-redis.yaml"
-if ! wait_for_pods_ready "app=redis" "portfolio" 60 "Redis"; then
+if ! wait_for_rollout "redis" "portfolio" 60 "Redis"; then
     log_warn "Redis not ready — cache and rate limiting will be unavailable"
 else
     REDIS_PING=$(kubectl exec -n portfolio deployment/redis -- redis-cli ping 2>/dev/null || echo "error")
@@ -522,7 +483,7 @@ echo ""
 # =============================================================================
 log_info "Deploying MinIO..."
 kubectl apply -f "$K8S_DIR/07-minio.yaml"
-if ! wait_for_pods_ready "app=minio" "portfolio" 90 "MinIO"; then
+if ! wait_for_rollout "minio" "portfolio" 90 "MinIO"; then
     log_error "MinIO failed"; exit 1
 fi
 
@@ -544,7 +505,7 @@ log_info "Deploying LibreTranslate (self-hosted translation)..."
 kubectl apply -f "$K8S_DIR/16-libretranslate.yaml"
 
 log_info "Waiting for LibreTranslate — first boot downloads language models, allow 2-3 minutes..."
-if ! wait_for_pods_ready "app=libretranslate" "portfolio" 300 "LibreTranslate"; then
+if ! wait_for_rollout "libretranslate" "portfolio" 300 "LibreTranslate"; then
     log_error "LibreTranslate failed"
     kubectl logs -n portfolio -l app=libretranslate --tail=30 2>/dev/null || true
     exit 1
@@ -594,7 +555,7 @@ echo ""
 # =============================================================================
 log_info "Deploying Image Service (NSFW enabled)..."
 kubectl apply -f "$K8S_DIR/08-image-service.yaml"
-if ! wait_for_pods_ready "app=image-service" "portfolio" 120 "Image Service"; then
+if ! wait_for_rollout "image-service" "portfolio" 180 "Image Service"; then
     log_error "Image Service failed"; exit 1
 fi
 
@@ -617,7 +578,7 @@ fi
 log_info "Deploying Temporal server and UI..."
 kubectl apply -f "$K8S_DIR/14-temporal.yaml"
 
-if ! wait_for_pods_ready "app=temporal" "portfolio" 120 "Temporal server"; then
+if ! wait_for_rollout "temporal" "portfolio" 120 "Temporal server"; then
     log_error "Temporal server failed"
     kubectl logs -n portfolio -l app=temporal -c temporal --tail=30 2>/dev/null || true
     exit 1
@@ -659,7 +620,7 @@ echo ""
 log_info "Deploying Temporal worker..."
 kubectl apply -f "$K8S_DIR/15-temporal-worker.yaml"
 
-if ! wait_for_deployment_ready "temporal-worker" "portfolio" 120 "Temporal worker"; then
+if ! wait_for_rollout "temporal-worker" "portfolio" 120 "Temporal worker"; then
     log_error "Temporal worker failed"
     kubectl logs -n portfolio -l app=temporal-worker -c temporal-worker --tail=30 2>/dev/null || true
     exit 1
@@ -730,7 +691,7 @@ echo ""
 log_info "Deploying Consumer worker..."
 kubectl apply -f "$K8S_DIR/13-consumer.yaml"
 
-if ! wait_for_deployment_ready "consumer" "portfolio" 60 "Consumer"; then
+if ! wait_for_rollout "consumer" "portfolio" 60 "Consumer"; then
     log_error "Consumer deployment failed"
     kubectl logs -n portfolio -l app=consumer -c consumer --tail=30 2>/dev/null || true
     exit 1
@@ -755,7 +716,7 @@ echo ""
 log_info "Deploying Backend (1 replica)..."
 kubectl apply -f "$K8S_DIR/09-backend.yaml"
 
-if ! wait_for_pods_ready "app=backend" "portfolio" 300 "Backend"; then
+if ! wait_for_rollout "backend" "portfolio" 300 "Backend"; then
     log_error "Backend failed"
     kubectl logs -n portfolio -l app=backend -c backend --tail=30 2>/dev/null || true
     exit 1
@@ -796,7 +757,7 @@ kubectl delete job grafana-init-users -n portfolio 2>/dev/null || true
 
 kubectl apply -f "$K8S_DIR/17-monitoring.yaml"
 
-if ! wait_for_pods_ready "app=grafana" "portfolio" 120 "Grafana"; then
+if ! wait_for_rollout "grafana" "portfolio" 120 "Grafana"; then
     log_error "Grafana failed"
     kubectl logs -n portfolio -l app=grafana -c grafana --tail=30 2>/dev/null || true
     exit 1
@@ -837,7 +798,7 @@ echo ""
 log_info "Deploying Nginx..."
 kubectl apply -f "$K8S_DIR/10-nginx.yaml"
 
-if ! wait_for_pods_ready "app=nginx" "portfolio" 60 "Nginx"; then
+if ! wait_for_rollout "nginx" "portfolio" 60 "Nginx"; then
     log_error "Nginx failed"; exit 1
 fi
 
