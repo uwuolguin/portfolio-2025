@@ -10,10 +10,13 @@ FastAPI application with:
 - Scheduled maintenance jobs
 """
 
+import atexit
 from contextlib import asynccontextmanager
 
 import structlog
 from fastapi import FastAPI, Request
+from posthog import Posthog
+from posthog.integrations.asgi import PosthogASGIMiddleware
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -29,6 +32,11 @@ from app.middleware.security import (
 )
 from app.routers import users, products, communes, companies, health
 from app.utils.exceptions import register_exception_handlers
+from app.utils.posthog_logs import (
+    posthog_logger,
+    setup_posthog_logs,
+    shutdown_posthog_logs,
+)
 from app.kafka.producer import kafka_producer
 from scripts.maintenance.cleanup_orphan_images import cleanup_orphan_images
 
@@ -43,14 +51,43 @@ async def scheduled_cleanup():
     try:
         await cleanup_orphan_images()
         logger.info("scheduled_cleanup_completed")
+        posthog_logger.info("Orphan image cleanup job completed")
     except Exception as e:  # pylint: disable=broad-exception-caught
         logger.error("scheduled_cleanup_failed", error=str(e), exc_info=True)
+        posthog_logger.error(
+            "Orphan image cleanup job failed", extra={"error_type": type(e).__name__}
+        )
 
 
 def create_app() -> FastAPI:
     """Factory function to create a FastAPI app instance with fresh scheduler"""
 
     scheduler = AsyncIOScheduler()
+
+    # Build the PostHog client at app build time (middleware cannot be added once the
+    # app starts). Left as None when no token is configured, so the app still boots.
+    posthog_token = (settings.posthog_project_token or "").strip()
+    posthog_client = None
+    if posthog_token:
+        posthog_client = Posthog(
+            posthog_token,
+            host=settings.posthog_host,
+            enable_exception_autocapture=True,
+            debug=settings.debug,
+        )
+        atexit.register(posthog_client.shutdown)
+    elif settings.debug:
+        logger.warning(
+            "posthog_not_configured",
+            message=(
+                "POSTHOG_PROJECT_TOKEN variable required by PostHog is missing or "
+                "un-configured, this causes events to be silently missed. This error "
+                "stops appearing once POSTHOG_PROJECT_TOKEN is configured"
+            ),
+        )
+
+    # PostHog log capture: only the dedicated posthog_logger is exported (no-op without token)
+    setup_posthog_logs()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -90,6 +127,9 @@ def create_app() -> FastAPI:
             )
 
             logger.info("application_startup_complete")
+            posthog_logger.info(
+                "Proveo API started", extra={"scheduler_jobs": len(scheduler.get_jobs())}
+            )
 
         except Exception as e:  # pylint: disable=broad-exception-caught
             logger.critical("application_startup_failed", error=str(e), exc_info=True)
@@ -117,6 +157,16 @@ def create_app() -> FastAPI:
         except Exception as e:  # pylint: disable=broad-exception-caught
             logger.error("application_shutdown_error", error=str(e), exc_info=True)
 
+        posthog_logger.info("Proveo API shutting down")
+        shutdown_posthog_logs()
+
+        # Flush queued PostHog events without failing shutdown on network errors
+        if posthog_client is not None:
+            try:
+                posthog_client.flush()
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
+
     fastapi_app = FastAPI(
         title=settings.project_name,
         version="1.0.0",
@@ -124,6 +174,9 @@ def create_app() -> FastAPI:
         docs_url="/docs" if settings.debug else None,
         redoc_url="/redoc" if settings.debug else None,
     )
+
+    # Call sites reach the shared client via request.app.state.posthog (None if unconfigured)
+    fastapi_app.state.posthog = posthog_client
 
     # Register custom exception handlers
     register_exception_handlers(fastapi_app)
@@ -156,6 +209,9 @@ def create_app() -> FastAPI:
                 logger.warning("rate_limit_check_failed", error=str(e))
 
         return await call_next(request)
+
+    if posthog_client is not None:
+        fastapi_app.add_middleware(PosthogASGIMiddleware, client=posthog_client)
 
     # Include routers
     fastapi_app.include_router(users.router, prefix=settings.api_v1_prefix)

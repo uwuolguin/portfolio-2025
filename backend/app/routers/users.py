@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, Response, Query, Body
+from fastapi import APIRouter, Depends, HTTPException, status, Response, Query, Body, Request
 from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 from typing import List
@@ -16,7 +16,10 @@ from app.schemas.users import (
 )
 from app.auth.jwt import verify_password, create_access_token
 from app.auth.csrf import generate_csrf_token
-from app.auth.dependencies import get_current_user, verify_csrf, require_admin
+from app.auth.dependencies import (
+    get_current_user, verify_csrf, require_admin, identify_posthog_user,
+    capture_posthog_event
+)
 from app.services.email_service import email_service
 from app.templates.email_verification import (
     verification_success_page,
@@ -33,6 +36,7 @@ router = APIRouter(prefix="/users", tags=["users"])
 @router.post("/signup", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def signup(
     user_data: UserSignup,
+    request: Request,
     db: asyncpg.Connection = Depends(get_db_write),
 ):
     try:
@@ -57,6 +61,13 @@ async def signup(
                 detail="Failed to send verification email, user deleted",
             )
 
+        identify_posthog_user(
+            request,
+            str(user.uuid),
+            {"email": user.email, "name": user.name},
+        )
+        capture_posthog_event(request, "user_signed_up")
+
         return user
 
     except ValueError as e:
@@ -70,10 +81,15 @@ async def signup(
 
 
 @router.get("/verify-email/{token}", response_class=HTMLResponse)
-async def verify_email(token: str, db: asyncpg.Connection = Depends(get_db_write)):
+async def verify_email(
+    token: str,
+    request: Request,
+    db: asyncpg.Connection = Depends(get_db_write),
+):
     """Verify user email with token from email link - returns HTML page"""
     try:
         user = await DB.verify_email(conn=db, token=token)
+        capture_posthog_event(request, "email_verified", distinct_id=str(user.uuid))
         return verification_success_page(user.email)
     except ValueError as e:
         return verification_error_page(str(e))
@@ -85,6 +101,7 @@ async def verify_email(token: str, db: asyncpg.Connection = Depends(get_db_write
 @router.post("/resend-verification")
 async def resend_verification(
     email: str,
+    request: Request,
     db: asyncpg.Connection = Depends(get_db_write),
     _: None = Depends(
                 rate_limit(
@@ -105,6 +122,9 @@ async def resend_verification(
                 token=verification_token,
                 user_name=user.name
             )
+            capture_posthog_event(
+                request, "verification_email_resent", distinct_id=str(user.uuid)
+            )
 
         return {"message": "Verification email sent. Please check your inbox."}
 
@@ -121,6 +141,7 @@ async def resend_verification(
 @router.post("/login", response_model=LoginResponse)
 async def login(
     user_data: UserLogin,
+    request: Request,
     response: Response,
     # Uses write pool intentionally: guards against replication lag
     # immediately after signup
@@ -171,6 +192,23 @@ async def login(
         secure=not settings.debug,
         samesite="lax",
         max_age=int(access_token_expires.total_seconds())
+    )
+
+    identify_posthog_user(
+        request,
+        str(user.uuid),
+        {
+            "email": user.email,
+            "name": user.name,
+            "role": user.role,
+            "email_verified": user.email_verified,
+        },
+    )
+
+    capture_posthog_event(
+        request,
+        "user_logged_in",
+        {"email_verified": user.email_verified, "role": user.role, "lang": user_data.lang},
     )
 
     logger.info("login_success", user_uuid=str(user.uuid), email_verified=user.email_verified)
@@ -228,6 +266,7 @@ async def get_current_user_info(current_user: dict = Depends(get_current_user)):
 
 @router.delete("/me", status_code=status.HTTP_200_OK)
 async def delete_me(
+    request: Request,
     response: Response,
     current_user: dict = Depends(get_current_user),
     db: asyncpg.Connection = Depends(get_db_write),
@@ -240,6 +279,12 @@ async def delete_me(
 
         response.delete_cookie(key="access_token", httponly=True, secure=not settings.debug, samesite="lax")
         response.delete_cookie(key="csrf_token", httponly=False, secure=not settings.debug, samesite="lax")
+
+        capture_posthog_event(
+            request,
+            "user_account_deleted",
+            {"company_deleted": bool(result.company_deleted)},
+        )
 
         logger.info(
             "user_account_deleted_with_companies",
