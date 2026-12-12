@@ -109,6 +109,7 @@ echo ""
 log_info "Importing backend to k3s..."
 docker save portfolio-backend:latest | sudo -n k3s ctr images import -
 log_success "Backend imported"
+docker rmi portfolio-backend:latest 2>/dev/null || true   # k3s has its own copy now; free the Docker one
 echo ""
 
 docker builder prune -f --filter "until=1m" 2>/dev/null || true
@@ -124,6 +125,7 @@ echo ""
 log_info "Importing image-service to k3s..."
 docker save portfolio-image-service:latest | sudo -n k3s ctr images import -
 log_success "Image service imported"
+docker rmi portfolio-image-service:latest 2>/dev/null || true
 echo ""
 
 docker builder prune -f --filter "until=1m" 2>/dev/null || true
@@ -139,6 +141,7 @@ echo ""
 log_info "Importing postgres to k3s..."
 docker save portfolio-postgres:16 | sudo -n k3s ctr images import -
 log_success "Postgres imported"
+docker rmi portfolio-postgres:16 2>/dev/null || true
 echo ""
 
 docker builder prune -f --filter "until=1m" 2>/dev/null || true
@@ -154,6 +157,7 @@ echo ""
 log_info "Importing nginx to k3s..."
 docker save portfolio-nginx:latest | sudo -n k3s ctr images import -
 log_success "Nginx imported"
+docker rmi portfolio-nginx:latest 2>/dev/null || true
 echo ""
 
 # =============================================================================
@@ -165,6 +169,10 @@ docker builder prune -af 2>/dev/null || true
 docker image prune -f 2>/dev/null || true
 
 log_success "Cleanup done"
+echo ""
+
+log_info "Disk usage after build:"
+df -h / | tail -1
 echo ""
 
 # =============================================================================
