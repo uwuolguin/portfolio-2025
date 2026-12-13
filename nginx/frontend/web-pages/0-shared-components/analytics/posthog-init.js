@@ -55,5 +55,57 @@ posthog.init('phc_yEgTirzre5m9zx29ZQX2uVomXWLw2DSdsBGztLtQLEGv', {
   // Behaviour version from the snippet (pageview capture, autocapture rules...).
   defaults: '2026-08-30',
   // Anonymous visitors don't create person profiles; only identified users do.
-  person_profiles: 'identified_only',
+  //
+  // posthog.identify() is NOT called anywhere on this site, on purpose (cost:
+  // PostHog prices events with person profiles higher, and this demo doesn't
+  // need them). So today every visitor is anonymous:
+  //   - identity = a random distinct_id created once per BROWSER and stored in
+  //     a cookie/localStorage (posthog.get_distinct_id() in the console shows
+  //     it). Same browser → same visitor; new browser/device/incognito → a
+  //     different "stranger".
+  //   - the IP is only a property on each event (used for country/city).
+  //     It never identifies anyone: an office shares one IP, a phone changes IP.
+  //   - form fields are never read: autocapture records the click, not the
+  //     value, and session replay masks inputs.
+  //
+  // To know WHICH real user did something (e.g. support: "find this user's
+  // replays and errors"), turn on identify with the user's uuid from our own
+  // auth, not the IP or the browser:
+  //   email + password → POST /api/v1/users/login → backend signs a JWT whose
+  //   "sub" is the user's uuid (plus name, email, role) → httpOnly cookie.
+  //   JS can't read that cookie (that's the XSS protection), so get the uuid
+  //   from GET /api/v1/users/me, which verifies the JWT and returns it:
+  //     const me = await response.json();
+  //     posthog.identify(me.uuid);   // stable DB id: same on every device
+  //   Each browser that logs in links its anonymous id to that uuid, so phone
+  //   + PC + laptop become ONE person. Call posthog.reset() on logout so the
+  //   next person on a shared computer isn't merged into the previous one.
+  //   Use the uuid, never the email: email is PII (GDPR) and can change.
+  // Client-side rate limit, set explicitly (these are the SDK defaults).
+  // A token bucket in the browser, BEFORE anything reaches nginx:
+  //   events_per_second  → tokens refill at this rate (sustained events/s)
+  //   events_burst_limit → bucket size: a spike up to this many is absorbed
+  // Past that, the SDK drops events and PostHog shows an ingestion warning
+  // ("posthog-js client rate limited"). Raise these only after checking the
+  // events are worth it: firing on every tick (e.g. video timeupdate) is the
+  // usual cause; send meaningful events instead (play, pause, milestones).
+  // Separate from nginx's posthog_limit: the SDK counts EVENTS, nginx counts
+  // HTTP REQUESTS (the SDK batches many events into one POST /ingest/...).
+  // Docs: https://posthog.com/docs/libraries/js/config
+  //
+  // How to see it work (browser console on any page of the site, no deploy):
+  //   posthog.debug(true)                       // SDK logs what it does
+  //   for (let i = 0; i < 150; i++) posthog.capture('rate_limit_test', { i })
+  //   → about 100 arrive (the burst), the rest are dropped and logged;
+  //     PostHog → Activity shows ~100 rate_limit_test events, and
+  //     Data management → Ingestion warnings shows "client rate limited".
+  //   posthog.debug(false)                      // turn logging off again
+  // To play with it: lower events_burst_limit (e.g. 20) and deploy, and the
+  // same loop is cut at ~20; raise it (e.g. 200) and all 150 arrive. Or
+  // change it live, without a deploy, from the console:
+  //   posthog.set_config({ rate_limiting: { events_per_second: 10, events_burst_limit: 20 } })
+  rate_limiting: {
+    events_per_second: 10,
+    events_burst_limit: 100,
+  },
 });

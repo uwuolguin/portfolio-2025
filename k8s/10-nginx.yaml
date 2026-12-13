@@ -228,6 +228,21 @@ data:
             "~^https://(www\.)?testproveoportfolio\.xyz$"   1;
         }
 
+        # DNS for the PostHog proxy (fix for IPv6 "Network unreachable").
+        # us.i.posthog.com resolves to IPv6 AND IPv4 addresses. With a plain
+        # hostname in proxy_pass, nginx resolves it once at startup, keeps all
+        # of them, and tries the IPv6 ones first; our pod network has no IPv6
+        # route, so every event paid 3 failed connects ("101: Network
+        # unreachable" in the error log) before falling back to IPv4.
+        #   ipv6=off   → only ask for IPv4 (A records), never IPv6 (AAAA)
+        #   valid=300s → re-resolve every 5 min while running, so a PostHog IP
+        #                change no longer needs an nginx restart
+        # 10.43.0.10 is the k3s cluster DNS (CoreDNS, service kube-dns), the
+        # same nameserver the pods use (check: kubectl get svc -n kube-system kube-dns).
+        # A resolver only applies when proxy_pass uses a VARIABLE (see /ingest).
+        resolver 10.43.0.10 ipv6=off valid=300s;
+        resolver_timeout 5s;
+
         # Shared memory zone for capping simultaneous open connections per IP.
         limit_conn_zone $binary_remote_addr zone=addr_conn:10m;
 
@@ -276,6 +291,32 @@ data:
             # Must be reachable over plain HTTP before the cert exists.
             location /.well-known/acme-challenge/ {
                 root /var/www/certbot;
+            }
+
+            # Kubernetes probes hit /health on port 80 (see Deployment).
+            # Without this block they fell into the redirect below and got a
+            # 301: still "healthy" to Kubernetes (any 2xx/3xx passes), but it
+            # only proved nginx could redirect, and it spammed the access log.
+            # `=` is an exact match, so it wins over `location /`.
+            #
+            # Why probe port 80 and not 443:
+            #   - Liveness should only answer "is the nginx process stuck?",
+            #     the one thing a restart can fix. Probing 443 would also test
+            #     the TLS cert: an expired/broken tls-secret would fail the
+            #     probe and restart nginx in a loop (the new pod loads the same
+            #     broken cert), hiding the real cause.
+            #   - No TLS handshake every few seconds for an internal check
+            #     (kubelet → pod IP, never on the internet).
+            #   - Trade-off: 80 can be healthy while 443 is broken. With more
+            #     replicas, a common split is liveness on 80 (restart if stuck)
+            #     and readiness on 443 with scheme: HTTPS (stop routing traffic
+            #     to a pod that can't serve HTTPS, without restarting it).
+            #     With one replica a failing readiness takes the whole site
+            #     out of rotation anyway, so both stay on 80 here.
+            location = /health {
+                access_log off;
+                add_header Content-Type text/plain;
+                return 200 "healthy\n";
             }
 
             # Redirect everything else to HTTPS permanently.
@@ -373,11 +414,17 @@ data:
             # That file is the real SDK; it later fetches extras (recorder.js...) here too.
             # Public files, don't count toward the event quota.
             # Only rate-limited. No Origin check: plain GETs, nothing to abuse.
-            # proxy_pass path swap: the matched prefix /ingest/static/ is replaced
-            # by /static/, so /ingest/static/array.js → us-assets…/static/array.js
+            #
+            # Variable host + rewrite (instead of proxy_pass .../static/):
+            # with a variable, nginx resolves the host at request time through
+            # the resolver above (IPv4 only). A variable proxy_pass can't do the
+            # prefix swap by itself, so `rewrite ... break` does it:
+            # /ingest/static/array.js → /static/array.js (query string kept).
             location ^~ /ingest/static/ {
                 limit_req zone=posthog_limit burst=10 nodelay;
-                proxy_pass https://us-assets.i.posthog.com/static/;
+                set $posthog_assets_host us-assets.i.posthog.com;
+                rewrite ^/ingest/static/(.*)$ /static/$1 break;
+                proxy_pass https://$posthog_assets_host;
                 proxy_ssl_server_name on;
                 proxy_set_header Host us-assets.i.posthog.com;
             }
@@ -391,14 +438,16 @@ data:
             #   - per-IP rate limit for scripts that fake Origin
             #   - X-Forwarded-For: the visitor's real IP, so PostHog geolocates users
             #     instead of seeing our droplet for everyone
-            # proxy_pass path swap: /ingest/ is replaced by /, so
-            # /ingest/e/ → us.i.posthog.com/e/
+            # Same variable + rewrite pattern as block 1 (IPv4-only resolver):
+            # /ingest/i/v0/e/ → /i/v0/e/ on us.i.posthog.com.
             location ^~ /ingest/ {
                 limit_req zone=posthog_limit burst=10 nodelay;
                 if ($posthog_origin_ok = 0) {
                     return 403;
                 }
-                proxy_pass https://us.i.posthog.com/;
+                set $posthog_host us.i.posthog.com;
+                rewrite ^/ingest/(.*)$ /$1 break;
+                proxy_pass https://$posthog_host;
                 proxy_ssl_server_name on;
                 proxy_set_header Host us.i.posthog.com;
                 proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -562,6 +611,16 @@ metadata:
     app: nginx
 spec:
   type: LoadBalancer
+  # Preserve the real client IP. With the default (Cluster), k3s ServiceLB
+  # SNATs incoming traffic (it may forward to a pod on another node, so the
+  # reply must come back through the forwarding node), and nginx saw every
+  # visitor as 10.42.0.1 (the cni0 gateway): PostHog got no geolocation and
+  # every per-IP limit_req/limit_conn was really one limit for the whole site.
+  # Local = only forward to pods on this node: no extra hop, no SNAT, so
+  # $remote_addr is the real client.
+  # Single node: it always has the nginx pod. Multi-node: run nginx as a
+  # DaemonSet, or use a cloud LB with health checks / PROXY protocol.
+  externalTrafficPolicy: Local
   ports:
     - port: 80
       targetPort: 80
