@@ -1,3 +1,4 @@
+/* global posthog */ // created at runtime by the loader below (window.posthog); tells ESLint it exists
 // =============================================================================
 // posthog-init.js — PostHog product analytics for every frontend page
 //
