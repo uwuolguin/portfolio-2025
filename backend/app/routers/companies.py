@@ -9,7 +9,7 @@ API endpoints for company management including:
 
 from fastapi import (
     APIRouter, Depends, HTTPException, status, 
-    UploadFile, File, Query, Form
+    UploadFile, File, Query, Form, Request
 )
 from typing import List, Optional
 from uuid import UUID
@@ -25,6 +25,7 @@ from app.auth.dependencies import (
     require_admin,
     verify_csrf,
     get_current_user,
+    capture_posthog_event,
 )
 from app.schemas.companies import (
     CompanyResponse,
@@ -144,6 +145,7 @@ async def upload_company_image(
     summary="Search companies",
 )
 async def search_companies(
+    request: Request,
     q: Optional[str] = Query(None, description="Search query"),
     commune: Optional[str] = Query(None, description="Filter by commune name"),
     product: Optional[str] = Query(None, description="Filter by product name"),
@@ -157,7 +159,7 @@ async def search_companies(
         search_query = normalize_whitespace(q) if q else ""
         commune_filter = normalize_whitespace(commune) if commune else None
         product_filter = normalize_whitespace(product) if product else None
-        return await DB.search_companies(
+        results = await DB.search_companies(
             conn=db,
             query=search_query,
             lang=lang,
@@ -166,6 +168,19 @@ async def search_companies(
             limit=limit,
             offset=offset,
         )
+        if offset == 0:
+            capture_posthog_event(
+                request,
+                "company_searched",
+                {
+                    "has_query": bool(search_query),
+                    "has_commune_filter": commune_filter is not None,
+                    "has_product_filter": product_filter is not None,
+                    "result_count": len(results),
+                    "lang": lang,
+                },
+            )
+        return results
     except Exception as e:
         logger.error("search_companies_failed", error=str(e), exc_info=True)
         raise HTTPException(
@@ -249,6 +264,7 @@ async def get_company(
     summary="Create a company",
 )
 async def create_company(
+    request: Request,
     name: str = Form(..., description="Company name"),
     commune_name: str = Form(..., description="Commune name"),
     product_name: str = Form(..., description="Product name"),
@@ -350,6 +366,15 @@ async def create_company(
         )
         
         logger.info("company_created", company_uuid=str(company.uuid), user_uuid=str(user_uuid))
+        capture_posthog_event(
+            request,
+            "company_created",
+            {
+                "company_uuid": str(company.uuid),
+                "lang": validated_lang,
+                "has_both_descriptions": bool(description_es and description_en),
+            },
+        )
         
         company_with_relations = await DB.get_company_by_uuid(db, company.uuid)
         if company_with_relations:
@@ -376,6 +401,7 @@ async def create_company(
     summary="Update my company",
 )
 async def update_my_company(
+    request: Request,
     name: Optional[str] = Form(None, description="Company name"),
     commune_name: Optional[str] = Form(None, description="Commune name"),
     product_name: Optional[str] = Form(None, description="Product name"),
@@ -539,6 +565,25 @@ async def update_my_company(
             company_uuid=str(company.uuid),
             user_uuid=str(user_uuid),
         )
+        capture_posthog_event(
+            request,
+            "company_updated",
+            {
+                "company_uuid": str(company.uuid),
+                "updated_fields": [
+                    field for field, value in (
+                        ("name", validated_name),
+                        ("address", validated_address),
+                        ("phone", validated_phone),
+                        ("email", validated_email),
+                        ("description", validated_desc_es or validated_desc_en),
+                        ("image", validated_image_url),
+                        ("product", validated_product_uuid),
+                        ("commune", validated_commune_uuid),
+                    ) if value is not None
+                ],
+            },
+        )
         
         # Fetch updated company with relations for response
         company_with_relations = await DB.get_company_by_uuid(db, updated_company.uuid)
@@ -566,6 +611,7 @@ async def update_my_company(
     summary="Delete my company",
 )
 async def delete_my_company(
+    request: Request,
     current_user: dict = Depends(require_verified_email),
     db: asyncpg.Connection = Depends(get_db_write),
     _: None = Depends(verify_csrf),
@@ -585,6 +631,9 @@ async def delete_my_company(
         )
         
         logger.info("company_deleted", company_uuid=str(company.uuid), user_uuid=str(user_uuid))
+        capture_posthog_event(
+            request, "company_deleted", {"company_uuid": str(company.uuid)}
+        )
         
         return CompanyDeleteResponse(
             uuid=result.uuid,

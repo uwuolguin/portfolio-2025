@@ -7,7 +7,7 @@ All sensitive values should be loaded from environment variables.
 SECURITY NOTE: Never commit .env files with real credentials!
 """
 
-from typing import List, Dict
+from typing import List, Dict, Optional
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -130,6 +130,12 @@ class Settings(BaseSettings):
     # Temporal
     # ------------------------------------------------------------------------
     temporal_host: str = "temporal:7233"
+
+    # ------------------------------------------------------------------------
+    # PostHog (optional - analytics is skipped when the token is unset)
+    # ------------------------------------------------------------------------
+    posthog_project_token: Optional[str] = None
+    posthog_host: str = "https://us.i.posthog.com"
 
 
 settings = Settings()
