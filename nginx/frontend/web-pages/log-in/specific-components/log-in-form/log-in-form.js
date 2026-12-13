@@ -170,10 +170,42 @@ document.addEventListener('DOMContentLoaded', () => {
                     body: JSON.stringify({ email, password, lang })
                 });
 
+                // PostHog custom events (see 0-shared-components/analytics/posthog-init.js).
+                // capture(event_name, properties?, options?)
+                //   event_name → what shows up in PostHog → Activity
+                //   properties → { lang }: 'es' | 'en' from getLanguage() (localStorage).
+                //                Lets us split logins by language (same split as the
+                //                Redpanda partitions). No email or other PII on purpose.
+                // window.posthog?. → optional chaining: if PostHog didn't load
+                // (ad blocker, file failed), the call is skipped instead of throwing,
+                // so analytics can never break the login itself.
                 if (response.ok) {
+                    // Why the options here and not on the failure events:
+                    // the SDK normally QUEUES events and flushes them every few
+                    // seconds. Right after this line we navigate away
+                    // (window.location.href), which destroys the page, its queue
+                    // and its timer, so a queued event would be lost.
+                    //   send_instantly: true    → skip the queue, send now
+                    //   transport: 'sendBeacon' → the browser keeps delivering the
+                    //     request even after the page unloads (a normal request can
+                    //     be cancelled mid-flight)
+                    // Page vs browser: a normal fetch/XHR belongs to the PAGE. When we
+                    // navigate, the browser discards the old page and cancels any
+                    // request it still had open. sendBeacon hands the request to the
+                    // BROWSER's own send queue, outside the page, so it is delivered
+                    // even if the page is gone a millisecond later (like dropping a
+                    // letter in the mailbox instead of carrying it out of the room).
+                    // Trade-offs: POST only, small payload (~64 KB), and our JS can't
+                    // read the response. fetch(url, { keepalive: true }) is equivalent.
+                    // This combo is what posthog-js documents for events sent right
+                    // before navigation. No sleep/delay needed: sendBeacon hands the
+                    // request to the browser, so waiting would only slow every login.
+                    // Failure events below stay on this page, so the normal queue is fine.
+                    window.posthog?.capture('login_succeeded', { lang }, { transport: 'sendBeacon', send_instantly: true });
                     setLoginState(true);
                     window.location.href = '/front-page/front-page.html';
                 } else if (response.status === 403) {
+                    window.posthog?.capture('login_failed', { reason: 'email_not_verified', lang });
                     const error = await response.json();
                     errorDiv.textContent = sanitizeText(error.detail) || t.invalidCredentials;
                     errorDiv.classList.remove('hidden');
@@ -181,6 +213,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     submitButton.disabled = false;
                     submitButton.textContent = t.loginButton;
                 } else {
+                    // Tracked here, not in catch, so it isn't counted twice
+                    // (the throw below lands in catch).
+                    window.posthog?.capture('login_failed', { reason: 'invalid_credentials', status: response.status, lang });
                     const error = await response.json();
                     throw new Error(error.detail || t.invalidCredentials);
                 }

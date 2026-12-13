@@ -173,8 +173,8 @@ data:
         # If the client can't receive data for longer than this, nginx closes the connection.
         send_timeout 10s;
 
-        # Gzip is a compression algorithm. When nginx sends a response 
-        # back to the client, instead of sending the raw bytes it compresses them first — the client receives 
+        # Gzip is a compression algorithm. When nginx sends a response
+        # back to the client, instead of sending the raw bytes it compresses them first — the client receives
         # a smaller payload, decompresses it, and renders it.
         gzip on;
 
@@ -208,6 +208,25 @@ data:
         # Shared memory zone for rate limiting static file requests by IP.
         # 10m = ~160,000 IP state entries. rate=10r/s = max 10 requests/sec per IP.
         limit_req_zone $binary_remote_addr zone=static_limit:10m rate=10r/s;
+
+        # Separate per-IP budget for PostHog ingestion, so analytics traffic
+        # can't starve page loads (and vice versa). The SDK batches events,
+        # so 5 req/s per IP is plenty for real users.
+        limit_req_zone $binary_remote_addr zone=posthog_limit:10m rate=5r/s;
+
+        # Which Origin headers may use the /ingest/ PostHog proxy.
+        #   ""            → allowed. Browsers omit Origin on same-origin GETs
+        #                   (e.g. the SDK fetching its remote config), so blocking
+        #                   an empty Origin would break our own pages.
+        #   our domain    → allowed (with or without www).
+        #   anything else → 0 → 403. A page on another site always sends its
+        #                   own Origin on cross-origin requests and cannot fake it.
+        # Scripts (curl) can fake or omit Origin — the rate limit covers those.
+        map $http_origin $posthog_origin_ok {
+            default                                          0;
+            ""                                               1;
+            "~^https://(www\.)?testproveoportfolio\.xyz$"   1;
+        }
 
         # Shared memory zone for capping simultaneous open connections per IP.
         limit_conn_zone $binary_remote_addr zone=addr_conn:10m;
@@ -329,6 +348,60 @@ data:
                 # Try exact URI, then as a directory, then return 403.
                 # 403 instead of 404 so attackers can't enumerate paths.
                 try_files $uri $uri/ =403;
+            }
+
+            # ── PostHog reverse proxy ──
+            # The browser only talks to our domain under /ingest/; nginx forwards
+            # to PostHog. PostHog has two servers:
+            #   us-assets.i.posthog.com → serves the SDK code (array.js, recorder.js...)
+            #   us.i.posthog.com        → receives the events (pageviews, clicks, custom)
+            # The phc_ key is public by design; this proxy is what limits abuse.
+            # Also avoids ad blockers, which block *.posthog.com directly.
+            #
+            # Building blocks (both defined in the http block above):
+            #   posthog_limit      → per-IP rate limit zone (5 r/s)
+            #   $posthog_origin_ok → 1/0 from the Origin map (our domain or empty = 1)
+            #
+            # Both locations set Host + SNI (proxy_ssl_server_name) to PostHog's own
+            # hostname, otherwise PostHog rejects a request addressed to our domain.
+            #
+            # ^~ = if this prefix matches, use this block and skip regex locations.
+            # /ingest/static/ is longer than /ingest/, so it wins for SDK files.
+
+            # Block 1 — SDK code downloads. Requested by the BROWSER, because the
+            # loader's init() inserts <script async src="/ingest/static/array.js">.
+            # That file is the real SDK; it later fetches extras (recorder.js...) here too.
+            # Public files, don't count toward the event quota.
+            # Only rate-limited. No Origin check: plain GETs, nothing to abuse.
+            # proxy_pass path swap: the matched prefix /ingest/static/ is replaced
+            # by /static/, so /ingest/static/array.js → us-assets…/static/array.js
+            location ^~ /ingest/static/ {
+                limit_req zone=posthog_limit burst=10 nodelay;
+                proxy_pass https://us-assets.i.posthog.com/static/;
+                proxy_ssl_server_name on;
+                proxy_set_header Host us-assets.i.posthog.com;
+            }
+
+            # Block 2 — traffic the real SDK generates once array.js runs:
+            # its config / feature flags, and our events (pageviews, clicks,
+            # login_succeeded) as POSTs. nginx stores nothing; PostHog does.
+            # Events are what can hurt us (junk data, burned free quota), so:
+            #   - Origin check: only our pages, or same-origin GETs (empty Origin).
+            #     Runs before the rate limit, so blocked requests aren't counted.
+            #   - per-IP rate limit for scripts that fake Origin
+            #   - X-Forwarded-For: the visitor's real IP, so PostHog geolocates users
+            #     instead of seeing our droplet for everyone
+            # proxy_pass path swap: /ingest/ is replaced by /, so
+            # /ingest/e/ → us.i.posthog.com/e/
+            location ^~ /ingest/ {
+                limit_req zone=posthog_limit burst=10 nodelay;
+                if ($posthog_origin_ok = 0) {
+                    return 403;
+                }
+                proxy_pass https://us.i.posthog.com/;
+                proxy_ssl_server_name on;
+                proxy_set_header Host us.i.posthog.com;
+                proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             }
 
             # Logo files — long-lived immutable cache.

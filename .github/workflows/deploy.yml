@@ -140,11 +140,10 @@ jobs:
             # Final verification that the deployed application is healthy.
             kubectl exec -n portfolio deployment/backend -- \
               pytest app/tests/ -v
-            # Rolling restart all deployments (zero downtime, one pod at a time)
-            kubectl rollout restart deployment -n portfolio
 
-            # Rolling restart all statefulsets
-            kubectl rollout restart statefulset -n portfolio
-
-            # Rolling restart all daemonsets
-            kubectl rollout restart daemonset -n portfolio
+            # Restart every workload ONE AT A TIME, in dependency order.
+            # Restarting everything at once overlapped old+new pods, their
+            # memory requests added up, and the 4GB node left pods stuck in
+            # Pending ("Insufficient memory") while dependents crashed.
+            # Still in "k8s scripts/" from the cd above; chmod +x already ran.
+            ./restart-staggered.sh
