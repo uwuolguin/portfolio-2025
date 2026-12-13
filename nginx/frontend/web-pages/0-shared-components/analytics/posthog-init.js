@@ -91,7 +91,7 @@ posthog.init('phc_yEgTirzre5m9zx29ZQX2uVomXWLw2DSdsBGztLtQLEGv', {
   // usual cause; send meaningful events instead (play, pause, milestones).
   // Separate from nginx's posthog_limit: the SDK counts EVENTS, nginx counts
   // HTTP REQUESTS (the SDK batches many events into one POST /ingest/...).
-  // Docs: https://posthog.com/docs/libraries/js/config
+  // Docs: https://posthog.com/docs/libraries/js/1.x.x (search rate_limiting)
   //
   // How to see it work (browser console on any page of the site, no deploy):
   //   posthog.debug(true)                       // SDK logs what it does
@@ -101,9 +101,7 @@ posthog.init('phc_yEgTirzre5m9zx29ZQX2uVomXWLw2DSdsBGztLtQLEGv', {
   //     Data management → Ingestion warnings shows "client rate limited".
   //   posthog.debug(false)                      // turn logging off again
   // To play with it: lower events_burst_limit (e.g. 20) and deploy, and the
-  // same loop is cut at ~20; raise it (e.g. 200) and all 150 arrive. Or
-  // change it live, without a deploy, from the console:
-  //   posthog.set_config({ rate_limiting: { events_per_second: 10, events_burst_limit: 20 } })
+  // same loop is cut at ~20; raise it (e.g. 200) and all 150 arrive.
   rate_limiting: {
     events_per_second: 10,
     events_burst_limit: 100,
