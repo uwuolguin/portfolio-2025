@@ -95,8 +95,76 @@ fi
 echo ""
 
 # =============================================================================
+# Free disk BEFORE building
+# =============================================================================
+# The kubelet garbage-collects images when the disk passes 85% (it frees down
+# to 80%), deleting every image no running pod uses. A freshly imported image
+# is "unused" until the deploy restarts its pods, so a disk spike during the
+# build deletes it. That happened twice:
+#   prod-12 and prod-17: "Missing image: portfolio-backend:latest"
+#   (journalctl -u k3s: usage=85 highThreshold=85 → "Removing image ...")
+# Prod-17 also lost rancher/mirrored-pause:3.6, the sandbox image every NEW
+# pod needs. Start each build from the most free space possible.
+log_info "Disk usage before cleanup:"
+df -h / | tail -1
+
+# 1. Docker: only a build tool here (each image is rmi'd after import), so its
+#    build cache and images are leftovers. k3s images live in containerd, a
+#    separate store that Docker commands never touch.
+log_info "Freeing Docker space (build cache + leftover images)..."
+docker builder prune -af 2>/dev/null || true
+docker image prune -af 2>/dev/null || true
+
+# 2. System logs: journald grew to ~4 GB. Keep the newest 500 MB.
+#    (Permanent cap: SystemMaxUse=500M in /etc/systemd/journald.conf)
+log_info "Trimming system logs to 500 MB..."
+sudo -n journalctl --vacuum-size=500M >/dev/null 2>&1 \
+    || log_warn "journalctl vacuum failed, continuing (logs not trimmed)"
+
+# 3. NOT done here: `k3s crictl rmi --prune`. Tried by hand on Dec 13: it
+#    deletes EVERY image without a running container, not just old versions:
+#    it also removed the pause (sandbox) image, curl, alpine:3.19 and freshly
+#    built portfolio-* images that weren't deployed yet. Old <none> versions
+#    are cleaned by the kubelet's own image GC instead.
+
+log_info "Disk usage before build:"
+df -h / | tail -1
+echo ""
+
+# =============================================================================
 # Build images one at a time to reduce peak memory usage
 # =============================================================================
+# ORDER MATTERS: image-service goes FIRST.
+# It is the only heavy build (1.6 GB image + several GB of build cache, plus a
+# second copy while `docker save | ctr import` runs), so it causes the disk
+# spike. Built first, the spike happens while none of the OTHER new images
+# exist yet, so GC can't delete them. The small images (backend, postgres,
+# nginx) are built after the spike, when the disk is back down.
+
+# -----------------------------------------------------------------------------
+# Image service (heavy: first)
+# -----------------------------------------------------------------------------
+log_info "Building image-service..."
+docker build $NO_CACHE_FLAG -t portfolio-image-service:latest ./image-service
+log_success "Image service built"
+echo ""
+
+# Drop ALL build cache BEFORE importing (not just entries older than 1m): the
+# image-service cache is several GB and nothing reuses it. The import puts a
+# 2nd 1.6 GB copy on disk (k3s), so the cache must be gone first or that
+# moment becomes the disk peak, and GC could delete the image just imported
+# (no pod uses it yet).
+docker builder prune -af 2>/dev/null || true
+
+log_info "Importing image-service to k3s..."
+docker save portfolio-image-service:latest | sudo -n k3s ctr images import -
+log_success "Image service imported"
+docker rmi portfolio-image-service:latest 2>/dev/null || true   # k3s has its own copy now; free the Docker one
+echo ""
+
+log_info "Disk usage after image-service:"
+df -h / | tail -1
+echo ""
 
 # -----------------------------------------------------------------------------
 # Backend
@@ -109,23 +177,7 @@ echo ""
 log_info "Importing backend to k3s..."
 docker save portfolio-backend:latest | sudo -n k3s ctr images import -
 log_success "Backend imported"
-docker rmi portfolio-backend:latest 2>/dev/null || true   # k3s has its own copy now; free the Docker one
-echo ""
-
-docker builder prune -f --filter "until=1m" 2>/dev/null || true
-
-# -----------------------------------------------------------------------------
-# Image service
-# -----------------------------------------------------------------------------
-log_info "Building image-service..."
-docker build $NO_CACHE_FLAG -t portfolio-image-service:latest ./image-service
-log_success "Image service built"
-echo ""
-
-log_info "Importing image-service to k3s..."
-docker save portfolio-image-service:latest | sudo -n k3s ctr images import -
-log_success "Image service imported"
-docker rmi portfolio-image-service:latest 2>/dev/null || true
+docker rmi portfolio-backend:latest 2>/dev/null || true
 echo ""
 
 docker builder prune -f --filter "until=1m" 2>/dev/null || true
@@ -176,10 +228,34 @@ df -h / | tail -1
 echo ""
 
 # =============================================================================
-# Verify
+# Verify (fail HERE, not later in the deploy)
 # =============================================================================
 echo "Imported images in k3s:"
 sudo -n k3s ctr images ls | grep portfolio || true
+echo ""
+
+# 1. Our 4 images must all still be there. If GC removed one, stop now with a
+#    clear message instead of failing later in deploy-k3s-local.sh.
+MISSING=0
+for img in portfolio-backend:latest portfolio-image-service:latest portfolio-nginx:latest portfolio-postgres:16; do
+    if ! sudo -n k3s ctr images ls -q | grep -q "$img"; then
+        log_error "Missing after build: $img (removed by kubelet image GC?)"
+        log_error "Check: sudo journalctl -u k3s | grep -i 'Removing image'"
+        MISSING=1
+    fi
+done
+if [ "$MISSING" -eq 1 ]; then
+    exit 1
+fi
+
+# 2. The pause (sandbox) image: every new pod needs it. GC removed it in
+#    prod-17. It's public, so pull it back if it's gone.
+PAUSE_IMAGE="docker.io/rancher/mirrored-pause:3.6"
+if ! sudo -n k3s ctr images ls -q | grep -q "^${PAUSE_IMAGE}$"; then
+    log_warn "Pause image missing (GC?), pulling ${PAUSE_IMAGE}..."
+    sudo -n k3s ctr images pull "$PAUSE_IMAGE"
+    log_success "Pause image restored"
+fi
 echo ""
 
 echo "=================================="
