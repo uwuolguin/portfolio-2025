@@ -1,22 +1,8 @@
 # Proveo: B2B Provider Marketplace
 
-## Live Demo
+## Live Demo (offline)
 
-| URL | What |
-|-----|------|
-| [https://testproveoportfolio.xyz/front-page/front-page.html](https://testproveoportfolio.xyz/front-page/front-page.html) | Frontend |
-| [https://testproveoportfolio.xyz/grafana](https://testproveoportfolio.xyz/grafana) | Grafana: live pipeline logs |
-
-**Try the live pipeline:** Sign up and log in on the frontend, open Grafana and your login event will show up in the dashboard within seconds -- if it doesn't, refresh the Grafana tab.
-
-**Grafana demo credentials:**
-
-> **Username:** `demo`
-> **Password:** `password`
-
-**A few things to know before poking around:**
-- Email verification uses the Resend free tier, so only the email acos2014600836@gmail.com can receive the verification link. Company creation is restricted to admin-verified users for now, but you can still sign up.
-- Private/incognito window recommended. Use passwords that do not relate to the ones you normally use, even though passwords are hashed.
+The live demo is currently offline. If you'd like a walkthrough, don't hesitate to contact me (details at the end of this README) and I'll be happy to show it running. In the meantime, the [introduction video](https://www.youtube.com/watch?v=Ai0jQaKIhJk) gives an overview, and everything needed to run it is in this repository: the Kubernetes manifests, the deploy scripts and the GitHub Actions pipeline.
 
 ---
 
@@ -26,7 +12,7 @@ A full-stack marketplace platform consolidating five years of professional exper
 
 The domain is a B2B marketplace where companies list their services. Simple enough to build as a side project, with enough operational surface area to make the infrastructure decisions meaningful.
 
-Runs on a single DigitalOcean droplet (4GB RAM, 2 AMD vCPUs, 60GB SSD). No dev/staging split, one environment, manual deploys, except for commits prefixed with `prod-`, which trigger a GitHub Actions pipeline that runs the deployment scripts automatically. The prefix-based trigger avoids burning GitHub Actions minutes on work-in-progress commits.
+Ran on a single DigitalOcean droplet (4GB RAM, 2 AMD vCPUs, 60GB SSD) until December 2026. No dev/staging split, one environment, manual deploys, except for commits prefixed with `prod-`, which trigger a GitHub Actions pipeline that runs the deployment scripts automatically. The prefix-based trigger avoids burning GitHub Actions minutes on work-in-progress commits.
 
 ---
 
@@ -53,7 +39,7 @@ nginx (TLS - HTTP->HTTPS - rate limiting - security headers)
    |
    |---> /images/*     Image Service (direct, backend bypassed)
    |
-   +---> /grafana/*    Grafana UI (HTTPS, static demo credentials)
+   +---> /grafana/*    Grafana UI (HTTPS, demo credentials)
 ```
 
 ### End-to-End Event Flow: Auth Event Pipeline
@@ -142,7 +128,7 @@ Temporal worker (portfolio-backend image, different CMD)
 - **Let's Encrypt**: automated TLS via certbot, auto-renewed via cron
 
 ### Observability
-- **Grafana**: live dashboard, publicly accessible with static demo credentials
+- **Grafana**: live dashboard, publicly accessible with demo credentials while the demo was online
 - **Loki**: log aggregation
 - **Alloy**: scrapes `temporal-worker` pod logs only via Kubernetes API, routes to Loki
 
@@ -169,9 +155,9 @@ Login and logout events publish to Redpanda, partitioned by language (`es -> 0`,
 Events are published via `asyncio.create_task` for sub-millisecond API response times. The HTTP response returns before Redpanda acknowledgment. For critical-path events where zero-loss is mandated over latency, `await` would be used to ensure delivery before responding. The rest of the wiring is production-grade: explicit partition routing, **manual offset commits** for **at-least-once delivery**, **deterministic workflow IDs** so duplicate Kafka delivery doesn't execute the workflow twice, fire-and-forget child workflows. Swap the mock email activity for a real one and the pipeline is production-ready.
 
 ### Live Pipeline Verification: Grafana
-Go to `https://testproveoportfolio.xyz/grafana` and log in with the demo credentials: username `demo`, password `password`. Then create an account on the demo site and log in. The event shows up in the dashboard within seconds -- if it doesn't, refresh the Grafana tab.
+*The live demo is offline for now (see Live Demo above); this is how it worked while it was running.* You opened Grafana, created an account on the demo site and logged in. The event showed up in the dashboard within seconds.
 
-What you'll see:
+What you saw:
 - `event_type`: login or logout
 - `email`: the account that triggered the event (anonymous for logouts)
 - `lang`: language the user was browsing in (es or en)
