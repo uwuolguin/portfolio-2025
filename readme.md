@@ -1,5 +1,7 @@
 # Proveo: B2B Provider Marketplace
 
+> **Note:** this version has known issues (blocking calls in async code, an unpinned third-party GitHub Action, basic tests). They are listed in [Known Gaps](#known-gaps).
+
 ## Live Demo (offline)
 
 The live demo is currently offline. If you'd like a walkthrough, don't hesitate to contact me (details at the end of this README) and I'll be happy to show it running. In the meantime, the [introduction video](https://www.youtube.com/watch?v=Ai0jQaKIhJk) gives an overview, and everything needed to run it is in this repository: the Kubernetes manifests, the deploy scripts and the GitHub Actions pipeline.
@@ -178,6 +180,9 @@ Vanilla ES6+, no framework, no build step. Components rebuild on state change by
 
 ## Known Gaps
 
+- **Blocking calls in async code (backend).** Three spots run synchronous work on the event loop: `bcrypt.checkpw` in `login` (`routers/users.py`), `bcrypt.hashpw` in `create_user` (`database/transactions.py`), and the synchronous `resend.Emails.send()` in `services/email_service.py`. While they run, the worker serves no other request. Fix: `await asyncio.to_thread(...)`. The image service already does this correctly with `run_in_threadpool`.
+- **Unpinned third-party GitHub Action.** `deploy.yml` uses `appleboy/ssh-action@master`, which receives the droplet's SSH key. Pinning it to a commit SHA, or replacing it with a plain `ssh` step, removes the supply-chain risk.
+- **Basic tests.** The suite covers the main endpoints; concurrency, idempotency and failure paths are not tested yet.
 - One environment. No dev/staging split.
 - CI/CD is scoped to `prod-*` commit prefixes via GitHub Actions: not a full pipeline.
 - Single point of failure. Single-node k3s means no high availability: if the droplet goes down, the entire stack goes down with it. Remediation: in a production environment this would be deployed across a managed Kubernetes control plane (EKS/GKE) with a multi-AZ node group.
