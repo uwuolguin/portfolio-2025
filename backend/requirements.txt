@@ -57,5 +57,9 @@ uritemplate==3.0.1
 urllib3==2.5.0
 uvicorn==0.38.0
 wrapt==1.14.2
+posthog>=8,<9
 pytest==7.4.3
 pytest-asyncio==0.21.1
+opentelemetry-api>=1.45,<1.46
+opentelemetry-sdk>=1.45,<1.46
+opentelemetry-exporter-otlp>=1.45,<1.46
