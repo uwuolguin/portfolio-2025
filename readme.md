@@ -1,6 +1,6 @@
 # Proveo: B2B Provider Marketplace
 
-> **Note:** this version has known issues (blocking calls in async code, an unpinned third-party GitHub Action, basic tests). They are listed in [Known Gaps](#known-gaps).
+> **Note:** this version has known issues (blocking calls in async code, an unpinned third-party GitHub Action, UUIDv4 primary keys, basic tests). They are listed in [Known Gaps](#known-gaps).
 
 ## Live Demo (offline)
 
@@ -182,6 +182,7 @@ Vanilla ES6+, no framework, no build step. Components rebuild on state change by
 
 - **Blocking calls in async code (backend).** Three spots run synchronous work on the event loop: `bcrypt.checkpw` in `login` (`routers/users.py`), `bcrypt.hashpw` in `create_user` (`database/transactions.py`), and the synchronous `resend.Emails.send()` in `services/email_service.py`. While they run, the worker serves no other request. Fix: `await asyncio.to_thread(...)`. The image service already does this correctly with `run_in_threadpool`.
 - **Unpinned third-party GitHub Action.** `deploy.yml` uses `appleboy/ssh-action@master`, which receives the droplet's SSH key. Pinning it to a commit SHA, or replacing it with a plain `ssh` step, removes the supply-chain risk.
+- **UUIDv4 primary keys everywhere.** Every table uses a random UUIDv4 primary key generated in Python (`uuid.uuid4()`), and the foreign keys (`user_uuid`, `product_uuid`, `commune_uuid`) are UUIDs too. At this scale the indexes fit in RAM and it doesn't matter, but at millions of rows random keys scatter inserts across the B-tree: page splits, half-empty pages, cache misses and more WAL. Fix: a `bigint GENERATED ALWAYS AS IDENTITY` primary key with a separate public UUID column, or UUIDv7 (time-ordered) for new rows.
 - **Basic tests.** The suite covers the main endpoints; concurrency, idempotency and failure paths are not tested yet.
 - One environment. No dev/staging split.
 - CI/CD is scoped to `prod-*` commit prefixes via GitHub Actions: not a full pipeline.
